@@ -455,6 +455,10 @@ public:
     virtual void setAlpha (float newAlpha) = 0;
 
     //==============================================================================
+    /// Set by the plugin format wrappers. `handleMouseEvent()` calls it first for every mouse event.
+    /// When it returns `true`, the host handles the event and JUCE ignores it.
+    std::function<bool (ModifierKeys)> hostMouseEventFilter;
+
     void handleMouseEvent (MouseInputSource::InputSourceType type, Point<float> positionWithinPeer, ModifierKeys newMods, float pressure,
                            float orientation, int64 time, PenDetails pen = {}, int touchIndex = 0);
 

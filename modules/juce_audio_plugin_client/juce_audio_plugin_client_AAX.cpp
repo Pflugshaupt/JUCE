@@ -545,8 +545,11 @@ namespace AAXClasses
                     const auto [flags, usesMultiTouch] = detail::PluginUtilities::getDesktopFlagsAndWindowsMultiTouchMode (component->pluginEditor.get());
                     component->addToDesktop (flags, nativeViewToAttachTo);
 
-                    if (auto* peer = component->getPeer())
+                    if (auto* peer = component->getPeer()) {
                         peer->setWindowsCanUseMultiTouch (usesMultiTouch);
+                        peer->hostMouseEventFilter = [view = component.get()] (ModifierKeys mouseMods)
+                            { return view->tryInterceptMouseEventForHost (mouseMods); };
+                    }
 
                     if (ModifierKeyReceiver* modReceiver = dynamic_cast<ModifierKeyReceiver*> (component->getPeer()))
                         modReceiver->setModifierKeyProvider (this);
@@ -652,7 +655,6 @@ namespace AAXClasses
                 {
                     lastValidSize = pluginEditor->getLocalBounds();
                     setBounds (lastValidSize);
-                    pluginEditor->addMouseListener (this, true);
                 }
 
                 owner.scaleManager.addListener (*this);
@@ -667,7 +669,6 @@ namespace AAXClasses
                 if (pluginEditor != nullptr)
                 {
                     PopupMenu::dismissAllActiveMenus();
-                    pluginEditor->removeMouseListener (this);
                     pluginEditor->processor.editorBeingDeleted (pluginEditor.get());
                 }
             }
@@ -677,22 +678,67 @@ namespace AAXClasses
                 g.fillAll (Colours::black);
             }
 
-            template <typename MethodType>
-            void callMouseMethod (const MouseEvent& e, MethodType method)
-            {
-                if (auto* vc = owner.GetViewContainer())
-                {
-                    auto parameterIndex = pluginEditor->getControlParameterIndex (*e.eventComponent);
-
-                    if (auto aaxParamID = owner.getAAXParamIDFromJuceIndex (parameterIndex))
-                    {
-                        uint32_t mods = 0;
-                        vc->GetModifiers (&mods);
-
-                        (vc->*method) (aaxParamID, mods);
-                    }
+            /// Sends a mouse event of the plug-in editor to Pro Tools, before JUCE handles it.
+            /// Additionally, Pro Tools automation modifiers are detected to block event everywhere.
+            /// Returns `true` in case the plugin should ignore the current event.
+            bool tryInterceptMouseEventForHost (ModifierKeys modifiers) {
+                auto* viewContainer = owner.GetViewContainer();
+                if (viewContainer == nullptr) {
+                    return false;
                 }
+                const bool buttonIsDown = modifiers.isAnyMouseButtonDown();
+                if (!mouseClickInProgress && !buttonIsDown) {
+                    return false;
+                }
+
+                // Add what JUCE knows to the modifiers of the host as a safety net (activating click can be missing flags).
+                uint32_t aaxModifiers = 0;
+                viewContainer->GetModifiers (&aaxModifiers);
+                if (modifiers.isShiftDown())        aaxModifiers |= AAX_eModifiers_Shift;
+                if (modifiers.isAltDown())          aaxModifiers |= AAX_eModifiers_Option;
+                if (modifiers.isCommandDown())      aaxModifiers |= AAX_eModifiers_Command;
+                if (modifiers.isRightButtonDown())  aaxModifiers |= AAX_eModifiers_SecondaryButton;
+               #if JUCE_MAC
+                // `AAX_eModifiers_Control` is Ctrl on macOS and the Win key on Windows.
+                // On Windows the Ctrl key was already handled by `isCommandDown()`.
+                if (modifiers.isCtrlDown())         aaxModifiers |= AAX_eModifiers_Control;
+               #endif
+
+                if (!mouseClickInProgress) {
+                    mouseClickInProgress = true;
+                    mouseClickParamID = nullptr;
+                    if (auto* mouseDownComponent = getComponentAt (getMouseXYRelative()); mouseDownComponent
+                        && pluginEditor && !mouseDownComponent->isCurrentlyBlockedByAnotherModalComponent()) {
+                        mouseClickParamID = owner.getAAXParamIDFromJuceIndex(pluginEditor->getControlParameterIndex (*mouseDownComponent));
+                    }
+                    const bool hostHandlesClick = mouseClickParamID != nullptr
+                        && viewContainer->HandleParameterMouseDown (mouseClickParamID, aaxModifiers) == AAX_SUCCESS;
+
+                    // mac: Cmd + Ctrl, or Cmd + right button. win: Ctrl + Win, or Ctrl + right button.
+                    const bool hasAutomationModifiers = (aaxModifiers & AAX_eModifiers_Command) != 0
+                        && (aaxModifiers & (AAX_eModifiers_Control | AAX_eModifiers_SecondaryButton)) != 0;
+
+                    juceIgnoreMouseClick = hostHandlesClick || hasAutomationModifiers;
+                } else {
+                    // Handle mouse-drag and mouse-up. Ignore host answers to stay consistent during the entire gesture.
+                    if (mouseClickParamID != nullptr) {
+                        if (buttonIsDown) {
+                            viewContainer->HandleParameterMouseDrag (mouseClickParamID, aaxModifiers);
+                        } else {
+                            viewContainer->HandleParameterMouseUp (mouseClickParamID, aaxModifiers);
+                        }
+                    }
+                    mouseClickInProgress = buttonIsDown;
+                }
+                return juceIgnoreMouseClick;
             }
+
+        private:
+            bool mouseClickInProgress = false;
+            bool juceIgnoreMouseClick = false;
+            AAX_CParamID mouseClickParamID = nullptr;
+
+        public:
 
             juce::Rectangle<int> getHostBounds() const
             {
@@ -703,10 +749,6 @@ namespace AAXClasses
                 const auto newSize = owner.scaleManager.convertToHostBounds (localArea);
                 return newSize;
             }
-
-            void mouseDown (const MouseEvent& e) override  { callMouseMethod (e, &AAX_IViewContainer::HandleParameterMouseDown); }
-            void mouseUp   (const MouseEvent& e) override  { callMouseMethod (e, &AAX_IViewContainer::HandleParameterMouseUp); }
-            void mouseDrag (const MouseEvent& e) override  { callMouseMethod (e, &AAX_IViewContainer::HandleParameterMouseDrag); }
 
             void parentSizeChanged() override
             {
