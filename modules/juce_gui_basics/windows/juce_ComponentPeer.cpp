@@ -114,6 +114,9 @@ bool ComponentPeer::isKioskMode() const
 void ComponentPeer::handleMouseEvent (MouseInputSource::InputSourceType type, Point<float> pos, ModifierKeys newMods,
                                       float newPressure, float newOrientation, int64 time, PenDetails pen, int touchIndex)
 {
+    if (type == MouseInputSource::InputSourceType::mouse && aaxMouseEventFilter != nullptr && aaxMouseEventFilter (newMods))
+        return;
+
     if (auto* mouse = Desktop::getInstance().mouseSources->getOrCreateMouseInputSource (type, touchIndex))
         MouseInputSource (*mouse).handleEvent (*this, pos, time, newMods, newPressure, newOrientation, pen);
 }
