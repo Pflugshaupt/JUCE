@@ -2036,6 +2036,11 @@ private:
             macHostWindow = detail::VSTWindowUtilities::attachComponentToWindowRefVST (component.get(), desktopFlags, parent);
            #endif
 
+            if (auto* peer = component->getPeer()) {
+                peer->hostMouseEventFilter = [view = component.get()] (ModifierKeys mouseMods)
+                    { return view->tryInterceptMouseEventForHost (mouseMods); };
+            }
+
             component->resizeHostWindow();
             attachedToParent();
 
@@ -2447,9 +2452,50 @@ private:
                 }
             }
 
+            /// Offers a right-click on plug-in editor to the host, before JUCE handles it.
+            /// The host gets the click only when it is on a control with a parameter
+            /// and the host has a context menu for this parameter.
+            /// Returns `true` in case the plugin should ignore the current event.
+            bool tryInterceptMouseEventForHost (ModifierKeys modifiers) {
+                const bool buttonIsDown = modifiers.isAnyMouseButtonDown();
+                if (!mouseClickInProgress && !buttonIsDown) {
+                    return false;
+                }
+                if (!mouseClickInProgress) {
+                    mouseClickInProgress = true;
+                    juceIgnoreMouseClick = modifiers.getRawFlags() == ModifierKeys::rightButtonModifier
+                        && showHostContextMenuAtMouse();
+                } else {
+                    mouseClickInProgress = buttonIsDown;
+                }
+                return juceIgnoreMouseClick;
+            }
+
             std::unique_ptr<AudioProcessorEditor> pluginEditor;
 
         private:
+            /// Asks the host for the context menu of the parameter under the mouse.
+            /// Returns `true` if the host provides a menu. The menu opens after the current mouse event.
+            bool showHostContextMenuAtMouse() {
+                const auto mousePosition = getMouseXYRelative();
+                const auto paramID = owner.findParameterImpl (mousePosition.x, mousePosition.y);
+                const auto* mouseDownComponent = getComponentAt (mousePosition);
+                const auto* peer = getPeer();
+                FUnknownPtr<Vst::IComponentHandler3> handler (owner.owner->getComponentHandler());
+                if (! paramID.has_value() || mouseDownComponent == nullptr || peer == nullptr || handler == nullptr
+                    || mouseDownComponent->isCurrentlyBlockedByAnotherModalComponent()) {
+                    return false;
+                }
+                VSTComSmartPtr menu { handler->createContextMenu (&owner, &*paramID), IncrementRef::no };
+                if (menu == nullptr || menu->getItemCount() == 0) {
+                    return false;
+                }
+                const auto hostScale = getDesktopScaleFactor() * (float) peer->getPlatformScaleFactor();
+                const auto hostPosition = (mousePosition.toFloat() * hostScale).roundToInt();
+                MessageManager::callAsync ([menu, hostPosition] { menu->popup (hostPosition.x, hostPosition.y); });
+                return true;
+            }
+
             void peerBoundsDidUpdate() override
             {
                 resizeHostWindow();
@@ -2458,6 +2504,8 @@ private:
             JuceVST3Editor& owner;
             std::unique_ptr<EditorHostContext> editorHostContext;
             bool resizingChild = false;
+            bool mouseClickInProgress = false;
+            bool juceIgnoreMouseClick = false;
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ContentWrapperComponent)
         };
